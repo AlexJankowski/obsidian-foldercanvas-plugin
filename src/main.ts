@@ -29,21 +29,23 @@ export interface FolderCanvasPluginSettings {
 	maxSpacing: number;
 	selectedHeading: string;
 	hideHeadingTitles: boolean;
+	syncOnStartup: boolean;
 }
 
 const DEFAULT_SETTINGS: FolderCanvasPluginSettings = {
 	nodesPerRow: 4,
 	openOnCreate: true,
-	canvasFileName: `Canvas-${Date.now()}.canvas`,
+	canvasFileName: "Canvas.canvas",
 	watchFolder: true,
-	nodeWidth: 250,
-	nodeHeight: 100,
+	nodeWidth: 300,
+	nodeHeight: 300,
 	nodeSpacing: 20,
 	maxWidth: 1000,
 	maxHeight: 1000,
 	maxSpacing: 100,
 	selectedHeading: "",
 	hideHeadingTitles: false,
+	syncOnStartup: true,
 };
 
 const PLUGIN_NAME = "foldercanvas";
@@ -105,10 +107,20 @@ export default class FolderCanvasPlugin extends Plugin {
 			})
 		);
 
-		this.app.workspace.onLayoutReady(() => {
+		this.app.workspace.onLayoutReady(async () => {
+			if (this.settings.syncOnStartup && this.settings.watchFolder) {
+				// Wait a bit to ensure the vault is fully loaded and indexed
+				setTimeout(async () => {
+					await this.syncAllCanvases();
+				}, 2000);
+			}
+
 			this.registerEvent(
 				this.app.vault.on("create", async (file) => {
-					if (file instanceof TFile && file.extension === "md") {
+					if (
+						file instanceof TFile &&
+						(file.extension === "md" || file.extension === "docx")
+					) {
 						setTimeout(() => this.updateCanvas("add", file), 100); // add 100ms delay to ensure file is fully created
 					}
 				})
@@ -116,7 +128,10 @@ export default class FolderCanvasPlugin extends Plugin {
 
 			this.registerEvent(
 				this.app.vault.on("delete", async (file) => {
-					if (file instanceof TFile && file.extension === "md") {
+					if (
+						file instanceof TFile &&
+						(file.extension === "md" || file.extension === "docx")
+					) {
 						this.updateCanvas("remove", file);
 					}
 				})
@@ -124,7 +139,10 @@ export default class FolderCanvasPlugin extends Plugin {
 
 			this.registerEvent(
 				this.app.vault.on("rename", async (file, oldPath) => {
-					if (file instanceof TFile && file.extension === "md") {
+					if (
+						file instanceof TFile &&
+						(file.extension === "md" || file.extension === "docx")
+					) {
 						setTimeout(
 							() => this.updateCanvas("rename", file, oldPath),
 							100
@@ -156,7 +174,8 @@ export default class FolderCanvasPlugin extends Plugin {
 
 		const files = folder.children.filter(
 			(file): file is TFile =>
-				file instanceof TFile && file.extension === "md"
+				file instanceof TFile &&
+				(file.extension === "md" || file.extension === "docx")
 		);
 
 		await createCanvasWithNodes(
@@ -170,9 +189,11 @@ export default class FolderCanvasPlugin extends Plugin {
 
 	async getCurrentCanvasFile(file: TFile) {
 		// Find the latest canvas file in the parent folder
-		const parentPath = file.path.split("/")[0];
+		const parentPath = file.parent ? file.parent.path : "";
 
-		const folder = this.app.vault.getFolderByPath(parentPath);
+		const folder = parentPath
+			? this.app.vault.getFolderByPath(parentPath)
+			: this.app.vault.getRoot();
 		if (!folder) return;
 
 		const canvases: TFile[] = [];
@@ -185,12 +206,11 @@ export default class FolderCanvasPlugin extends Plugin {
 				const components = parseFileName(normalizedFileName);
 				if (
 					file.extension === "canvas" &&
-					file.path.includes(components.baseName)
+					file.name.includes(components.baseName)
 				) {
 					canvases.push(file);
 				}
-			} else {
-				// @ts-ignore - Accessing children property of TFolder
+			} else if (file instanceof TFolder) {
 				file.children?.forEach((child) => getCurrentCanvas(child));
 			}
 		};
@@ -215,12 +235,8 @@ export default class FolderCanvasPlugin extends Plugin {
 
 		if (action === "add") {
 			if (canvasFile.parent) {
-				const index = canvasFile.parent.children.filter(
-					(file: TFile) => file.extension === "md"
-				).length;
-
+				const index = canvasData.nodes.length;
 				const newNode = new CanvasNode(index, file.path, this.settings);
-
 				canvasData.nodes.push(newNode.toJSON());
 			}
 		} else if (action === "remove") {
@@ -241,6 +257,91 @@ export default class FolderCanvasPlugin extends Plugin {
 			JSON.stringify(canvasData, null, 2)
 		);
 		new Notice("Canvas updated.");
+	}
+
+	async syncAllCanvases() {
+		const canvasFiles = this.app.vault
+			.getFiles()
+			.filter((file) => file.extension === "canvas");
+
+		if (canvasFiles.length === 0) return;
+
+		console.log(`[Folder Canvas] Starting startup sync for ${canvasFiles.length} canvas files...`);
+
+		let updateCount = 0;
+		const normalizedFileName = normalizeFileName(
+			this.settings.canvasFileName
+		);
+		const components = parseFileName(normalizedFileName);
+
+		for (const canvasFile of canvasFiles) {
+			// Logic: Match if the filename contains the baseName from settings
+			// OR if the canvas data contains nodes specifically from this folder?
+			// For now, we stick to filename matching but make it case-insensitive.
+			if (canvasFile.name.toLowerCase().includes(components.baseName.toLowerCase())) {
+				const parentFolder = canvasFile.parent;
+				if (!parentFolder) continue;
+
+				const folderFiles = parentFolder.children.filter(
+					(file): file is TFile =>
+						file instanceof TFile &&
+						(file.extension === "md" || file.extension === "docx")
+				);
+
+				try {
+					const content = await this.app.vault.read(canvasFile);
+					let canvasData: TCanvasData;
+					try {
+						canvasData = JSON.parse(content);
+					} catch (e) {
+						continue;
+					}
+
+					let changed = false;
+
+					// Remove nodes for files that no longer exist
+					const nodesBefore = canvasData.nodes.length;
+					if (canvasData.nodes) {
+						canvasData.nodes = canvasData.nodes.filter((node) => {
+							return folderFiles.some((f) => f.path === node.file);
+						});
+						if (canvasData.nodes.length !== nodesBefore) changed = true;
+
+						// Add missing files
+						for (const file of folderFiles) {
+							const alreadyInCanvas = canvasData.nodes.some(
+								(node) => node.file === file.path
+							);
+							if (!alreadyInCanvas) {
+								const index = canvasData.nodes.length;
+								const newNode = new CanvasNode(
+									index,
+									file.path,
+									this.settings
+								);
+								canvasData.nodes.push(newNode.toJSON());
+								changed = true;
+							}
+						}
+					}
+
+					if (changed) {
+						await this.app.vault.modify(
+							canvasFile,
+							JSON.stringify(canvasData, null, 2)
+						);
+						updateCount++;
+					}
+				} catch (err) {
+					console.error(`[Folder Canvas] Failed to sync ${canvasFile.path}:`, err);
+				}
+			}
+		}
+
+		if (updateCount > 0) {
+			new Notice(`Synchronized ${updateCount} Canvas files.`);
+			console.log(`[Folder Canvas] Sync complete. Updated ${updateCount} files.`);
+		}
 	}
 
 	async triggerCommandById() {
@@ -351,6 +452,21 @@ class FolderCanvasSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.watchFolder)
 					.onChange(async (value) => {
 						this.plugin.settings.watchFolder = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		// Toggle setting for sync on startup
+		new Setting(containerEl)
+			.setName("Sync on startup")
+			.setDesc(
+				"Automatically sync all project Canvas files when Obsidian starts."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.syncOnStartup)
+					.onChange(async (value) => {
+						this.plugin.settings.syncOnStartup = value;
 						await this.plugin.saveSettings();
 					})
 			);

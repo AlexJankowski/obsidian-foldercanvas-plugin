@@ -67,13 +67,21 @@ export async function createCanvasWithNodes(
 		nodes: await Promise.all(
 			files.map(async (file, index) => {
 				try {
-					const content = await app.vault.read(file);
-					const headings = content
-						.split("\n")
-						.filter((line: string) => line.trim().match(/^#+\s+/))
-						.map((line: string) => line.replace(/^#+\s*/, ""));
 					const fileSettings = { ...settings };
-					if (!headings.includes(settings.selectedHeading)) {
+					if (file.extension === "md") {
+						const content = await app.vault.read(file);
+						const headings = content
+							.split("\n")
+							.filter((line: string) =>
+								line.trim().match(/^#+\s+/)
+							)
+							.map((line: string) =>
+								line.replace(/^#+\s*/, "")
+							);
+						if (!headings.includes(settings.selectedHeading)) {
+							fileSettings.selectedHeading = "";
+						}
+					} else {
 						fileSettings.selectedHeading = "";
 					}
 					return new CanvasNode(index, file.path, fileSettings);
